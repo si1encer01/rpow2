@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+import os, argparse, http.cookiejar, json, pathlib, queue, signal, subprocess, threading, time, urllib.error, urllib.request, random
+
+API = 'https://api.rpow2.com'
+BASE = pathlib.Path(os.environ.get('RPOW2_HOME', pathlib.Path(__file__).resolve().parent))
+COOKIE_PATH = BASE / 'cookies.txt'
+MINER = str(BASE / 'rpow2_miner')
+stop = threading.Event()
+children = {}
+children_lock = threading.Lock()
+stats_lock = threading.Lock()
+challenge_q = queue.Queue()
+mint_q = queue.Queue()
+
+stats = {
+    'minted': 0,
+    'mint_errors': 0,
+    'challenge_errors': 0,
+    'miner_errors': 0,
+    'hashes': 0,
+    'active_miners': 0,
+    'challenge_http_ms': 0.0,
+    'mint_http_ms': 0.0,
+    'challenges_fetched': 0,
+    'solutions_found': 0,
+    'mint_requeued': 0,
+}
+
+def log(msg):
+    print(time.strftime('%Y-%m-%d %H:%M:%S'), msg, flush=True)
+
+def load_cookie_header():
+    cj = http.cookiejar.MozillaCookieJar(str(COOKIE_PATH))
+    cj.load(ignore_discard=True, ignore_expires=True)
+    return '; '.join([f'{c.name}={c.value}' for c in cj])
+
+def api(method, path, cookie, payload=None, timeout=30):
+    data = None
+    headers = {'user-agent': 'rpow2-native-pool/queue-2.0', 'cookie': cookie}
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers['content-type'] = 'application/json'
+    req = urllib.request.Request(API + path, data=data, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode('utf-8', 'replace')
+            if resp.status == 204 or not body:
+                return None
+            return json.loads(body)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode('utf-8', 'replace')
+        try:
+            detail = json.loads(body)
+        except Exception:
+            detail = {'status': e.code, 'body': body[:500]}
+        raise RuntimeError(f'HTTP {e.code} {path}: {detail}')
+
+def is_transient(e):
+    msg = str(e)
+    return (
+        'HTTP 429' in msg or
+        'HTTP 500' in msg or
+        'HTTP 502' in msg or
+        'HTTP 503' in msg or
+        'HTTP 504' in msg or
+        'Bad Gateway' in msg or
+        'Service Temporarily Unavailable' in msg or
+        'Gateway Time-out' in msg or
+        'RATE_LIMITED' in msg or
+        'Connection reset by peer' in msg or
+        'UNEXPECTED_EOF' in msg or
+        'Remote end closed connection' in msg or
+        'handshake operation timed out' in msg or
+        'timed out' in msg or
+        'Temporary failure in name resolution' in msg
+    )
+
+def api_retry(method, path, cookie, payload=None, timeout=30, attempts=4, base_sleep=0.4):
+    last = None
+    for i in range(attempts):
+        try:
+            return api(method, path, cookie, payload=payload, timeout=timeout)
+        except Exception as e:
+            last = e
+            if not is_transient(e) or i == attempts - 1:
+                raise
+            time.sleep(base_sleep * (2 ** i) + random.random() * 0.25)
+    raise last
+
+def parse_found(out):
+    for line in out.splitlines():
+        if line.startswith('FOUND '):
+            parts = line.split()
+            return parts[1], int(parts[2]), float(parts[3]), float(parts[4])
+    raise RuntimeError(f'no FOUND line: {out[-500:]}')
+
+def put_drop_oldest(q, item):
+    while not stop.is_set():
+        try:
+            q.put(item, timeout=0.2)
+            return True
+        except queue.Full:
+            try:
+                q.get_nowait()
+                q.task_done()
+            except Exception:
+                pass
+    return False
+
+def challenge_fetcher(fid, cookie, max_backoff):
+    backoff = 0.2
+    while not stop.is_set():
+        # Keep a small buffer, but do not hammer API if queue is already full.
+        if challenge_q.full():
+            time.sleep(0.2)
+            continue
+        try:
+            t0 = time.time()
+            ch = api_retry('POST', '/challenge', cookie, timeout=30, attempts=4, base_sleep=0.7)
+            t1 = time.time()
+            item = {
+                'challenge_id': ch['challenge_id'],
+                'nonce_prefix': ch['nonce_prefix'],
+                'difficulty_bits': int(ch['difficulty_bits']),
+                'fetched_at': time.time(),
+            }
+            with stats_lock:
+                stats['challenges_fetched'] += 1
+                stats['challenge_http_ms'] += (t1 - t0) * 1000
+            put_drop_oldest(challenge_q, item)
+            backoff = 0.2
+        except Exception as e:
+            with stats_lock:
+                stats['challenge_errors'] += 1
+            log(f'fetcher={fid} ERROR {e}')
+            if is_transient(e):
+                time.sleep(backoff + random.random() * 0.5)
+                backoff = min(max_backoff, backoff * 1.5 + 0.2)
+            else:
+                time.sleep(2)
+
+def mining_worker(wid, threads_per_worker, max_challenge_age):
+    while not stop.is_set():
+        child = None
+        try:
+            try:
+                ch = challenge_q.get(timeout=1)
+            except queue.Empty:
+                continue
+            age = time.time() - ch.get('fetched_at', time.time())
+            if max_challenge_age > 0 and age > max_challenge_age:
+                challenge_q.task_done()
+                continue
+            cid = ch['challenge_id']
+            prefix = ch['nonce_prefix']
+            diff = int(ch['difficulty_bits'])
+            with stats_lock:
+                stats['active_miners'] += 1
+            child = subprocess.Popen([MINER, prefix, str(diff), str(threads_per_worker)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with children_lock:
+                children[wid] = child
+            out, err = child.communicate(timeout=260)
+            rc = child.returncode
+            with children_lock:
+                children.pop(wid, None)
+            child = None
+            with stats_lock:
+                if stats['active_miners'] > 0:
+                    stats['active_miners'] -= 1
+            challenge_q.task_done()
+            if rc != 0:
+                raise RuntimeError(f'miner rc={rc}; stderr={err[-300:]} stdout={out[-300:]}')
+            if stop.is_set():
+                break
+            nonce, hashes, elapsed, rate = parse_found(out)
+            solution = {
+                'challenge_id': cid,
+                'solution_nonce': nonce,
+                'difficulty_bits': diff,
+                'hashes': hashes,
+                'mine_s': elapsed,
+                'miner_rate': rate,
+                'found_at': time.time(),
+            }
+            with stats_lock:
+                stats['solutions_found'] += 1
+                stats['hashes'] += hashes
+            # Never drop solutions if avoidable. This is more valuable than prefetched challenges.
+            while not stop.is_set():
+                try:
+                    mint_q.put(solution, timeout=1)
+                    break
+                except queue.Full:
+                    log(f'worker={wid} mint_q full; waiting to preserve solution challenge={cid}')
+        except subprocess.TimeoutExpired:
+            with stats_lock:
+                stats['miner_errors'] += 1
+                if stats['active_miners'] > 0:
+                    stats['active_miners'] -= 1
+            with children_lock:
+                p = children.pop(wid, None)
+            if p:
+                p.kill()
+            log(f'worker={wid} ERROR miner timeout')
+            time.sleep(1)
+        except Exception as e:
+            with stats_lock:
+                stats['miner_errors'] += 1
+                if child is not None and stats['active_miners'] > 0:
+                    stats['active_miners'] -= 1
+            with children_lock:
+                children.pop(wid, None)
+            log(f'worker={wid} ERROR {e}')
+            time.sleep(1)
+
+def mint_submitter(mid, cookie, max_solution_age):
+    while not stop.is_set():
+        try:
+            try:
+                sol = mint_q.get(timeout=1)
+            except queue.Empty:
+                continue
+            age = time.time() - sol.get('found_at', time.time())
+            if max_solution_age > 0 and age > max_solution_age:
+                with stats_lock:
+                    stats['mint_errors'] += 1
+                log(f'minter={mid} DROP stale solution challenge={sol["challenge_id"]} age={age:.1f}s')
+                mint_q.task_done()
+                continue
+            try:
+                t0 = time.time()
+                minted = api_retry('POST', '/mint', cookie, {'challenge_id': sol['challenge_id'], 'solution_nonce': sol['solution_nonce']}, timeout=45, attempts=10, base_sleep=0.8)
+                t1 = time.time()
+                with stats_lock:
+                    stats['minted'] += 1
+                    stats['mint_http_ms'] += (t1 - t0) * 1000
+                    minted_n = stats['minted']
+                if minted_n <= 10 or minted_n % 50 == 0:
+                    token = minted.get('token', {}) if isinstance(minted, dict) else {}
+                    log(f'minter={mid} mint#{minted_n} token={token.get("id", "?")} diff={sol["difficulty_bits"]} hashes={sol["hashes"]} mine_s={sol["mine_s"]:.3f} miner_rate={sol["miner_rate"]:.1f}MH/s')
+                mint_q.task_done()
+            except Exception as e:
+                with stats_lock:
+                    stats['mint_errors'] += 1
+                if is_transient(e) and not stop.is_set():
+                    with stats_lock:
+                        stats['mint_requeued'] += 1
+                    # Requeue solved nonce for another attempt. Avoid tight loop under outage.
+                    try:
+                        mint_q.put(sol, timeout=1)
+                    except queue.Full:
+                        log(f'minter={mid} ERROR mint_q full while requeue: {e}')
+                    log(f'minter={mid} REQUEUE {e}')
+                    time.sleep(1 + random.random())
+                else:
+                    log(f'minter={mid} ERROR {e}')
+                mint_q.task_done()
+        except Exception as e:
+            log(f'minter={mid} LOOP_ERROR {e}')
+            time.sleep(1)
+
+def reporter(workers, threads_per_worker, interval):
+    last_t = time.time()
+    last_m = 0
+    last_h = 0
+    while not stop.wait(interval):
+        now = time.time()
+        with stats_lock:
+            s = dict(stats)
+        dm = s['minted'] - last_m
+        dh = s['hashes'] - last_h
+        dt = now - last_t
+        log(
+            f'REPORT workers={workers} threads_per_worker={threads_per_worker} target_threads={workers*threads_per_worker} '
+            f'active_miners={s["active_miners"]} q_chal={challenge_q.qsize()} q_mint={mint_q.qsize()} '
+            f'fetched={s["challenges_fetched"]} solved={s["solutions_found"]} minted={s["minted"]} +{dm}/{dt:.1f}s '
+            f'mint_rate={dm/dt:.2f}/s errors={s["challenge_errors"]+s["miner_errors"]+s["mint_errors"]} '
+            f'cherr={s["challenge_errors"]} merr={s["miner_errors"]} minterr={s["mint_errors"]} requeued={s["mint_requeued"]} '
+            f'hash_rate_effective={dh/dt/1e6:.1f}MH/s'
+        )
+        last_t, last_m, last_h = now, s['minted'], s['hashes']
+
+def handle_signal(signum, frame):
+    log(f'received signal {signum}, stopping')
+    stop.set()
+    with children_lock:
+        ps = list(children.values())
+    for p in ps:
+        try:
+            p.send_signal(signal.SIGINT)
+        except Exception:
+            pass
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--workers', type=int, default=64)
+    ap.add_argument('--threads-per-worker', type=int, default=6)
+    ap.add_argument('--report-interval', type=int, default=10)
+    ap.add_argument('--fetchers', type=int, default=0)
+    ap.add_argument('--minters', type=int, default=0)
+    ap.add_argument('--challenge-buffer', type=int, default=0)
+    ap.add_argument('--mint-buffer', type=int, default=0)
+    ap.add_argument('--max-challenge-age', type=float, default=240.0)
+    ap.add_argument('--max-solution-age', type=float, default=900.0)
+    ap.add_argument('--max-api-backoff', type=float, default=20.0)
+    args = ap.parse_args()
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    # Apply defaults derived from worker count after argparse.
+    fetchers = args.fetchers if args.fetchers > 0 else max(4, min(16, max(1, args.workers // 6)))
+    minters = args.minters if args.minters > 0 else max(2, min(16, args.workers // 4))
+    chal_buf = args.challenge_buffer if args.challenge_buffer > 0 else max(args.workers * 2, fetchers * 4)
+    mint_buf = args.mint_buffer if args.mint_buffer > 0 else max(args.workers * 2, 128)
+    global challenge_q, mint_q
+    challenge_q = queue.Queue(maxsize=chal_buf)
+    mint_q = queue.Queue(maxsize=mint_buf)
+
+    cookie = load_cookie_header()
+    try:
+        me = api_retry('GET', '/me', cookie, attempts=5, timeout=20, base_sleep=1.0)
+    except Exception as e:
+        log(f'WARN /me unavailable at startup: {e}; starting workers anyway')
+        me = {}
+    log(f'starting rpow2 queue pool email={me.get("email", "?")} balance={me.get("balance", "?")} workers={args.workers} threads_per_worker={args.threads_per_worker} target_threads={args.workers*args.threads_per_worker} fetchers={fetchers} minters={minters} challenge_buffer={chal_buf} mint_buffer={mint_buf}')
+
+    threads = []
+    rt = threading.Thread(target=reporter, args=(args.workers, args.threads_per_worker, args.report_interval), daemon=True)
+    rt.start()
+    threads.append(rt)
+    for i in range(fetchers):
+        t = threading.Thread(target=challenge_fetcher, args=(i, cookie, args.max_api_backoff), daemon=True)
+        t.start(); threads.append(t)
+        time.sleep(0.01)
+    for i in range(minters):
+        t = threading.Thread(target=mint_submitter, args=(i, cookie, args.max_solution_age), daemon=True)
+        t.start(); threads.append(t)
+        time.sleep(0.01)
+    for i in range(args.workers):
+        t = threading.Thread(target=mining_worker, args=(i, args.threads_per_worker, args.max_challenge_age), daemon=True)
+        t.start(); threads.append(t)
+        time.sleep(0.01)
+    try:
+        while not stop.is_set():
+            time.sleep(1)
+    finally:
+        stop.set()
+        for t in threads:
+            if t is not rt:
+                t.join(timeout=2)
+        log('stopped')
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,21 @@
+# Secrets / local state
+cookies.txt
+*.cookie
+*.cookies
+.env
+.env.*
+*.pem
+*.key
+id_*
+
+# Runtime output
+*.log
+nohup.out
+__pycache__/
+*.pyc
+
+# Build outputs
+rpow2_miner
+*.o
+*.so
+*.dylib

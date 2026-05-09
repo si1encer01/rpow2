@@ -1,0 +1,30 @@
+Created: 2026-05-09T06:13:14Z
+Source host: redacted
+Source path: redacted
+
+Files:
+.gitignore
+MANIFEST.txt
+README.md
+activate_link.py
+activate_rpow2_link_no_redirect.py
+autotune_mine.py
+autotune_mine.py.before_high_concurrency_20260509_004453
+balance.py
+mine_loop.py
+mine_loop.py.before_latest_frontend_20260509T020001Z
+mine_pool.py
+mine_pool.py.bak_queue_20260509_001249
+mine_pool.py.bak_retry_20260509_000920
+mine_pool.py.before_aggressive_parallel_20260509T032906Z
+mine_pool.py.before_browser_headers_20260509_010355
+mine_pool.py.before_high_concurrency_20260509_004453
+mine_pool.py.before_latest_frontend_20260509T020001Z
+mine_pool.py.before_local_difficulty_20260509T021445Z
+mine_pool.py.before_restore_preopt_20260509_014726
+mine_pool.py.before_retry_restore_20260509_004023
+mine_pool.py.queue_bad_20260509_003832
+rpow2_miner.c
+rpow2_miner_opt.c
+send_all_rpow2.py
+send_rpow2.py

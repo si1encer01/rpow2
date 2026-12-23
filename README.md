@@ -30,3 +30,6 @@ By default scripts read `cookies.txt` from the repository directory. Override pa
 
 Do not commit real cookies or environment files.
 
+## License
+
+Original code in this repository is licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE).
